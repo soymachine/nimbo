@@ -1,0 +1,271 @@
+// Nimbo Book 1 - Illustrator document builder (ExtendScript, ES3).
+// Builds a multi-artboard CMYK document from the data written by tools/build.py:
+// editable Bezier paths, live point text, named layers, global swatches and guides.
+//
+// Data coordinates are page points with y pointing down from each artboard's top-left.
+
+var NB = {};
+
+NB.SWATCH_NAMES = {
+    "K": "Nimbo Black", "W": "Nimbo White", "INK": "Nimbo Ink", "TEAL": "Nimbo Teal",
+    "TEAL_LT": "Nimbo Teal Light", "TEAL_DK": "Nimbo Teal Dark", "YELLOW": "Nimbo Yellow",
+    "YELLOW_LT": "Nimbo Yellow Light", "CORAL": "Nimbo Coral", "CORAL_LT": "Nimbo Coral Light",
+    "PINK": "Nimbo Pink", "CREAM": "Nimbo Cream", "STEEL": "Nimbo Steel", "STEEL_DK": "Nimbo Steel Dark",
+    "WOOD": "Nimbo Wood", "BLUE_LT": "Nimbo Sky", "MUSTARD": "Nimbo Mustard"
+};
+
+NB.cmyk = function (v) {
+    var c = new CMYKColor();
+    c.cyan = v[0];
+    c.magenta = v[1];
+    c.yellow = v[2];
+    c.black = v[3];
+    return c;
+};
+
+// Global process swatches, so a colour can be changed everywhere from the Swatches panel.
+NB.makeColors = function (doc, data, useGlobal) {
+    var colors = {};
+    for (var key in data.swatches) {
+        if (!data.swatches.hasOwnProperty(key)) continue;
+        var cm = NB.cmyk(data.swatches[key]);
+        var col = cm;
+        if (useGlobal) {
+            try {
+                var spot = doc.spots.add();
+                spot.name = NB.SWATCH_NAMES[key] || ("Nimbo " + key);
+                spot.color = cm;
+                spot.colorType = ColorModel.PROCESS;
+                var sc = new SpotColor();
+                sc.spot = spot;
+                sc.tint = 100;
+                col = sc;
+            } catch (e) {
+                col = cm;
+            }
+        }
+        colors[key] = col;
+    }
+    return colors;
+};
+
+NB.fontCache = {};
+NB.missingFonts = [];
+
+NB.findFont = function (candidates) {
+    var key = candidates.join("|");
+    if (NB.fontCache[key]) return NB.fontCache[key];
+    var f = null;
+    for (var i = 0; i < candidates.length && !f; i++) {
+        try {
+            f = app.textFonts.getByName(candidates[i]);
+        } catch (e) {
+            f = null;
+        }
+    }
+    if (!f) {
+        f = app.textFonts[0];
+    }
+    if (f && f.name !== candidates[0]) {
+        NB.missingFonts.push(candidates[0] + " (used " + f.name + ")");
+    }
+    NB.fontCache[key] = f;
+    return f;
+};
+
+NB.isSmooth = function (p) {
+    // p = [ax, ay, inx, iny, outx, outy]; smooth when both handles exist and are opposite
+    var ix = p[2] - p[0], iy = p[3] - p[1], ox = p[4] - p[0], oy = p[5] - p[1];
+    var li = Math.sqrt(ix * ix + iy * iy), lo = Math.sqrt(ox * ox + oy * oy);
+    if (li < 0.01 || lo < 0.01) return false;
+    var cross = (ix * oy - iy * ox) / (li * lo);
+    var dot = (ix * ox + iy * oy) / (li * lo);
+    return Math.abs(cross) < 0.02 && dot < 0;
+};
+
+NB.buildPath = function (container, sub, ox, oy) {
+    var p = container.pathItems.add();
+    var pts = sub.p;
+    var anchors = [];
+    for (var i = 0; i < pts.length; i++) {
+        anchors.push([ox + pts[i][0], oy - pts[i][1]]);
+    }
+    p.setEntirePath(anchors);
+    for (var j = 0; j < pts.length; j++) {
+        var pp = p.pathPoints[j];
+        pp.leftDirection = [ox + pts[j][2], oy - pts[j][3]];
+        pp.rightDirection = [ox + pts[j][4], oy - pts[j][5]];
+        pp.pointType = NB.isSmooth(pts[j]) ? PointType.SMOOTH : PointType.CORNER;
+    }
+    p.closed = sub.c === 1;
+    return p;
+};
+
+NB.style = function (p, it, colors) {
+    if (it.f) {
+        p.filled = true;
+        p.fillColor = colors[it.f];
+    } else {
+        p.filled = false;
+    }
+    if (it.st) {
+        p.stroked = true;
+        p.strokeColor = colors[it.st];
+        p.strokeWidth = it.w;
+        p.strokeCap = StrokeCap.ROUNDENDCAP;
+        p.strokeJoin = StrokeJoin.ROUNDENDJOIN;
+    } else {
+        p.stroked = false;
+    }
+};
+
+NB.addShape = function (container, it, colors, ox, oy) {
+    var item;
+    if (it.s.length === 1) {
+        item = NB.buildPath(container, it.s[0], ox, oy);
+        NB.style(item, it, colors);
+        if (it.eo) item.evenodd = true;
+    } else {
+        item = container.compoundPathItems.add();
+        for (var k = 0; k < it.s.length; k++) {
+            var sp = NB.buildPath(item, it.s[k], ox, oy);
+            NB.style(sp, it, colors);
+            if (it.eo) sp.evenodd = true;
+        }
+    }
+    if (it.n) item.name = it.n;
+    return item;
+};
+
+NB.addGuide = function (container, it, ox, oy) {
+    for (var k = 0; k < it.s.length; k++) {
+        var p = NB.buildPath(container, it.s[k], ox, oy);
+        p.filled = false;
+        p.stroked = false;
+        p.guides = true;
+    }
+};
+
+NB.addText = function (container, it, colors, ox, oy) {
+    var tf = container.textFrames.pointText([ox + it.x, oy - it.y]);
+    tf.contents = it.l.join("\r");
+    var tr = tf.textRange;
+    var ca = tr.characterAttributes;
+    ca.textFont = NB.findFont(it.fn);
+    ca.size = it.sz;
+    ca.autoLeading = false;
+    ca.leading = it.ld;
+    ca.tracking = it.tr || 0;
+    ca.fillColor = colors[it.f];
+    if (it.st) {
+        ca.strokeColor = colors[it.st];
+        ca.strokeWeight = it.w;
+    }
+    var just = it.al === "left" ? Justification.LEFT : (it.al === "right" ? Justification.RIGHT : Justification.CENTER);
+    var paras = tr.paragraphs;
+    for (var i = 0; i < paras.length; i++) {
+        paras[i].paragraphAttributes.justification = just;
+    }
+    // re-anchor: justification is applied around the original anchor point
+    tf.name = it.n || it.l[0];
+    return tf;
+};
+
+NB.build = function (data, options) {
+    options = options || {};
+    var n = data.artboards.length;
+    var cols = options.columns || 4;
+    var gap = options.gap || 72;
+    var w = data.artboards[0].w, h = data.artboards[0].h;
+
+    var doc = null;
+    try {
+        var preset = new DocumentPreset();
+        preset.title = data.name;
+        preset.colorMode = DocumentColorSpace.CMYK;
+        preset.width = w;
+        preset.height = h;
+        preset.units = RulerUnits.Inches;
+        preset.numArtboards = 1;
+        if (options.bleed) {
+            preset.documentBleedLink = true;
+            preset.documentBleedOffsetRect = [options.bleed, options.bleed, options.bleed, options.bleed];
+        }
+        doc = app.documents.addDocument(DocumentPresetType.Print, preset);
+    } catch (e0) {
+        doc = app.documents.add(DocumentColorSpace.CMYK, w, h);
+    }
+
+    // artboards in reading order, laid out in rows
+    var first = doc.artboards[0].artboardRect; // [left, top, right, bottom]
+    var L0 = first[0], T0 = first[1];
+    for (var i = 1; i < n; i++) {
+        var c = i % cols, r = Math.floor(i / cols);
+        var l = L0 + c * (w + gap), t = T0 - r * (h + gap);
+        doc.artboards.add([l, t, l + data.artboards[i].w, t - data.artboards[i].h]);
+    }
+    for (var a = 0; a < n; a++) {
+        doc.artboards[a].name = data.artboards[a].name;
+    }
+
+    var colors = NB.makeColors(doc, data, options.globalSwatches);
+
+    // layers: data.layers is top-to-bottom; layers.add() puts each new layer on top
+    var layers = {};
+    var defaultLayer = doc.layers[0];
+    for (var li = data.layers.length - 1; li >= 0; li--) {
+        var lay = doc.layers.add();
+        lay.name = data.layers[li];
+        layers[data.layers[li]] = lay;
+    }
+    defaultLayer.remove();
+
+    for (var b = 0; b < n; b++) {
+        var ab = data.artboards[b];
+        var rect = doc.artboards[b].artboardRect;
+        var ox = rect[0], oy = rect[1];
+        for (var ln = 0; ln < data.layers.length; ln++) {
+            var lname = data.layers[ln];
+            var items = ab.layers[lname];
+            if (!items || !items.length) continue;
+            var layer = layers[lname];
+            var g = layer.groupItems.add();
+            g.name = ab.name + " - " + lname;
+            for (var k = 0; k < items.length; k++) {
+                var it = items[k];
+                if (it.k === "p") NB.addShape(g, it, colors, ox, oy);
+                else if (it.k === "t") NB.addText(g, it, colors, ox, oy);
+                else if (it.k === "g") NB.addGuide(g, it, ox, oy);
+            }
+            if (options.onProgress) options.onProgress(b + 1, n);
+        }
+    }
+
+    // layer states last (locked/hidden layers cannot receive new art)
+    for (var name in data.layerOptions) {
+        if (!data.layerOptions.hasOwnProperty(name) || !layers[name]) continue;
+        var o = data.layerOptions[name];
+        if (o.printable === false) layers[name].printable = false;
+        if (o.visible === false) layers[name].visible = false;
+        if (o.locked === true) layers[name].locked = true;
+    }
+    doc.artboards.setActiveArtboardIndex(0);
+    return doc;
+};
+
+NB.save = function (doc, file) {
+    var opts = new IllustratorSaveOptions();
+    opts.pdfCompatible = true;
+    opts.embedICCProfile = true;
+    opts.fontSubsetThreshold = 100;
+    doc.saveAs(file, opts);
+};
+
+NB.report = function (title, file, started) {
+    var secs = Math.round((new Date().getTime() - started) / 1000);
+    var msg = title + " built in " + secs + " s\n\nSaved: " + file.fsName;
+    if (NB.missingFonts.length) {
+        msg += "\n\nFonts not found (install the fonts in /fonts, then rerun):\n- " + NB.missingFonts.join("\n- ");
+    }
+    alert(msg);
+};
